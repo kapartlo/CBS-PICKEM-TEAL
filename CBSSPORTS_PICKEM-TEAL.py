@@ -83,21 +83,31 @@ def american_odds_to_probability(odds):
         return 100 / (value + 100)
     return -value / (-value + 100)
 
+def _extract_moneyline_probability(odds_item, team_odds, side):
+    nested_odds = odds_item.get("moneyline", {})
+    if isinstance(nested_odds, dict):
+        side_odds = nested_odds.get(side, {})
+        if isinstance(side_odds, dict):
+            close_odds = side_odds.get("close", {})
+            if isinstance(close_odds, dict):
+                probability = american_odds_to_probability(close_odds.get("odds"))
+                if probability is not None:
+                    return probability
+    return american_odds_to_probability(
+        team_odds.get("moneyLine", team_odds.get("moneyline"))
+    )
+
 def get_market_probabilities(odds_items, home_id, away_id):
     for odds in odds_items:
         home_odds = odds.get("homeTeamOdds", {})
         away_odds = odds.get("awayTeamOdds", {})
-        odds_home_id = str(home_odds.get("team", {}).get("id", ""))
-        odds_away_id = str(away_odds.get("team", {}).get("id", ""))
+        odds_home_id = str(home_odds.get("team", {}).get("id") or home_odds.get("teamId") or "")
+        odds_away_id = str(away_odds.get("team", {}).get("id") or away_odds.get("teamId") or "")
         if odds_home_id != home_id or odds_away_id != away_id:
             continue
 
-        home_implied = american_odds_to_probability(
-            home_odds.get("moneyLine", home_odds.get("moneyline"))
-        )
-        away_implied = american_odds_to_probability(
-            away_odds.get("moneyLine", away_odds.get("moneyline"))
-        )
+        home_implied = _extract_moneyline_probability(odds, home_odds, "home")
+        away_implied = _extract_moneyline_probability(odds, away_odds, "away")
         if home_implied is None or away_implied is None:
             continue
 
@@ -148,6 +158,12 @@ def fetch_summary_probabilities(event_id, home_id, away_id, is_live):
                         "ESPN live win probability",
                     )
         raise ValueError(f"ESPN has no valid live win-probability update for event {event_id}")
+
+    market_probabilities = get_market_probabilities(
+        summary.get("pickcenter", []), home_id, away_id
+    )
+    if market_probabilities is not None:
+        return market_probabilities
 
     predictor = summary.get("predictor", {})
     if (
@@ -1030,8 +1046,15 @@ else:
                     f'{display_value}</td>'
                 )
                 continue
+            cell_title = ""
+            if row_index == 1 and column_index >= 3:
+                original_column = picks_df.columns[column_index]
+                pair = column_matchups.get(original_column)
+                source = PROBABILITY_SOURCES.get(pair) if pair is not None else None
+                if source:
+                    cell_title = f' title="Source: {escapeHtml(source, quote=True)}"'
             cells.append(
-                f'<td{cell_tabindex} data-sort="{sort_value}">{display_value}</td>'
+                f'<td{cell_tabindex}{cell_title} data-sort="{sort_value}">{display_value}</td>'
             )
         if row_index < 2:
             row_class = ' class="pinned-row"'
@@ -1862,13 +1885,40 @@ else:
             width="stretch",
             unsafe_allow_javascript=True,
         )
+        source_counts = {}
+        for pair in DEFAULT_PAIRING_MAP:
+            source = PROBABILITY_SOURCES.get(pair, "Unknown")
+            source_counts[source] = source_counts.get(source, 0) + 1
+        source_summary = ", ".join(
+            f"{count} {source}" for source, count in source_counts.items()
+        )
         st.caption(
             "Sim First-Place Share is each player's share of first place across 10,000 weekly simulations "
-            "(ties split the share). Simulations use ESPN live win probabilities. "
+            "(ties split the share). Pregame odds use no-vig market moneylines when available "
+            "(falling back to ESPN's matchup predictor); in-progress games use ESPN live win probabilities. "
+            f"Current sources: {source_summary}. "
             "With 3 or fewer games left, Root For lists the preferred outcomes for contenders. "
             "A bold 0 means the recommended outcome goes against that player's pick. "
             "Eliminated players still see their highest-point picks."
         )
+        with st.expander("Probability sources"):
+            source_rows = []
+            for home, away in DEFAULT_PAIRING_MAP:
+                pair = (home, away)
+                home_probability, away_probability, tie_probability = GAME_PROBABILITIES[pair]
+                favorite = home if home_probability >= away_probability else away
+                favorite_probability = max(home_probability, away_probability)
+                source_rows.append({
+                    "Matchup": f"{away} at {home}",
+                    "Favorite": f"{favorite} ({favorite_probability:.1%})",
+                    "Tie": f"{tie_probability:.1%}" if tie_probability > 0 else "0.0%",
+                    "Source": PROBABILITY_SOURCES.get(pair, "Unknown"),
+                })
+            st.dataframe(
+                pd.DataFrame(source_rows),
+                hide_index=True,
+                width="stretch",
+            )
 
         st.subheader(
             "📈 Locked + Active Pts, Simulation Median Pts, and Maximum Possible"
